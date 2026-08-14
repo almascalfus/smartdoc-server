@@ -1,0 +1,3 @@
+SmartDoc is an AI-powered RAG assistant.
+It answers questions using internal documents.
+The capital of France is Paris.

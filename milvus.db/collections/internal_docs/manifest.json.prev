@@ -1,0 +1,27 @@
+{
+  "active_wal_number": 15,
+  "current_seq": 80,
+  "index_specs": {
+    "embedding": {
+      "build_params": {},
+      "field_name": "embedding",
+      "index_type": "AUTOINDEX",
+      "metric_type": "COSINE",
+      "search_params": {}
+    }
+  },
+  "manifest_format_version": 2,
+  "partitions": {
+    "_default": {
+      "data_files": [
+        "data/data_000001_000077.parquet",
+        "data/data_000078_000078.parquet",
+        "data/data_000079_000079.parquet",
+        "data/data_000080_000080.parquet"
+      ],
+      "delta_files": []
+    }
+  },
+  "schema_version": 1,
+  "version": 17
+}
