@@ -8,7 +8,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from backend.core.config import settings
 from backend.services.document_loader import LoadedDocument, load_document
 from backend.services.embeddings import generate_embedding
-from backend.services.milvus_store import MilvusStore
+from backend.services.milvus_store import vector_store
 from backend.utils.logger import logger
 
 
@@ -25,7 +25,7 @@ class DocumentIngestionService:
 
     def __init__(self) -> None:
         """Initialize the document ingestion service."""
-        self.vector_store = MilvusStore()
+        self.vector_store = vector_store
 
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=settings.chunk_size,

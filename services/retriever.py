@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from backend.core.config import settings
 from backend.services.embeddings import generate_embedding
-from backend.services.milvus_store import MilvusStore
+from backend.services.milvus_store import vector_store
 from backend.utils.logger import logger
 
 
@@ -21,7 +21,7 @@ class Retriever:
 
     def __init__(self) -> None:
         """Initialize the retriever."""
-        self.vector_store = MilvusStore()
+        self.vector_store = vector_store
         self.similarity_threshold = settings.similarity_threshold
 
         logger.info(
@@ -33,6 +33,7 @@ class Retriever:
         self,
         query: str,
         top_k: int | None = None,
+        source_files: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         """
         Retrieve the most relevant document chunks.
@@ -43,6 +44,9 @@ class Retriever:
         Args:
             query: User's natural-language question.
             top_k: Maximum number of chunks to retrieve.
+            source_files: If given, restrict retrieval to chunks from
+                these source files only. None/empty searches every
+                indexed document.
 
         Returns:
             A list of relevant RetrievedChunk objects.
@@ -54,8 +58,9 @@ class Retriever:
             raise ValueError("Query cannot be empty.")
 
         logger.info(
-            "Retrieving relevant chunks for query: %s",
+            "Retrieving relevant chunks for query: %s (source_files=%s)",
             query,
+            source_files,
         )
 
         query_embedding = generate_embedding(query)
@@ -63,6 +68,7 @@ class Retriever:
         results = self.vector_store.search(
             embedding=query_embedding,
             limit=top_k,
+            source_files=source_files,
         )
 
         chunks: list[RetrievedChunk] = []

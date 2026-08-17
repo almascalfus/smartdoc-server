@@ -1,10 +1,11 @@
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pdfplumber
-from docx import Document as DocxDocument
-from docx.table import Table as DocxTable
 from pdfplumber.page import Page as PdfPage
 from pdfplumber.table import Table as PdfTable
 
@@ -12,6 +13,13 @@ from backend.utils.logger import logger
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
+_LIBREOFFICE_TIMEOUT_SECONDS = 120
+
+_LIBREOFFICE_BINARY_CANDIDATES = (
+    "soffice",
+    "libreoffice",
+    "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+)
 
 @dataclass
 class LoadedDocument:
@@ -61,7 +69,7 @@ def load_document(file_path: str | Path) -> list[LoadedDocument]:
     return _load_txt(path)
 
 
-def _load_pdf(path: Path) -> list[LoadedDocument]:
+def _load_pdf(path: Path, source_name: str | None = None) -> list[LoadedDocument]:
     """
     Extract text and tables from each page of a PDF document.
 
@@ -70,7 +78,14 @@ def _load_pdf(path: Path) -> list[LoadedDocument]:
     plain-text extraction - otherwise table content would appear twice
     per page: once cleanly structured, once as jumbled inline text
     with column structure and reading order lost.
+
+    Args:
+        path: Path to the PDF to read.
+        source_name: Filename to record as the source. Defaults to
+            `path.name`; used by DOCX ingestion to cite the original
+            `.docx` filename instead of its converted temp PDF's name.
     """
+    name = source_name or path.name
     documents: list[LoadedDocument] = []
 
     with pdfplumber.open(path) as pdf:
@@ -98,7 +113,7 @@ def _load_pdf(path: Path) -> list[LoadedDocument]:
             documents.append(
                 LoadedDocument(
                     content=content,
-                    source_file=path.name,
+                    source_file=name,
                     page_number=page_number,
                 )
             )
@@ -106,7 +121,7 @@ def _load_pdf(path: Path) -> list[LoadedDocument]:
     logger.info(
         "Loaded %d pages from %s",
         len(documents),
-        path.name,
+        name,
     )
 
     return documents
@@ -146,78 +161,106 @@ def _render_pdf_table(table: PdfTable) -> str:
 
 def _load_docx(path: Path) -> list[LoadedDocument]:
     """
-    Extract structured text from a DOCX document.
+    Extract page-accurate text and tables from a DOCX document.
 
-    Headings are rendered as markdown-style heading markers and list
-    items as bullet markers, with a blank line ahead of each so the
-    text splitter can split on natural section/heading boundaries
-    instead of treating the whole document as one flat blob. Tables
-    are extracted separately - `document.paragraphs` does not include
-    them, so they were previously dropped from ingestion entirely.
+    DOCX stores no fixed page boundaries in its XML - Word computes
+    pagination dynamically at render/print time from fonts, margins,
+    and page size, none of which is saved in the file. The only way to
+    get real, citation-worthy page numbers is to render the document
+    the way Word would and see where pages actually fall, so the file
+    is converted to PDF via headless LibreOffice and then processed
+    with the same page-accurate extraction used for native PDFs.
+
+    Raises:
+        ValueError: If LibreOffice is not installed or the conversion
+            fails or times out.
     """
-    document = DocxDocument(path)
+    converted_pdf_path = _convert_docx_to_pdf(path)
 
-    lines: list[str] = []
+    try:
+        return _load_pdf(converted_pdf_path, source_name=path.name)
+    finally:
+        converted_pdf_path.unlink(missing_ok=True)
 
-    for paragraph in document.paragraphs:
-        text = paragraph.text.strip()
 
-        if not text:
-            continue
-
-        style_name = paragraph.style.name if paragraph.style else ""
-
-        if style_name.startswith("Heading"):
-            lines.append("")
-            lines.append(f"{'#' * _heading_level(style_name)} {text}")
-        elif style_name.startswith("List"):
-            lines.append(f"- {text}")
-        else:
-            lines.append(text)
-
-    for table in document.tables:
-        table_text = _render_docx_table(table)
-
-        if table_text:
-            lines.append("")
-            lines.append(table_text)
-
-    content = "\n".join(lines).strip()
-
-    if not content:
-        logger.warning("No text found in DOCX document: %s", path.name)
-        return []
-
-    logger.info("Loaded DOCX document: %s", path.name)
-
-    return [
-        LoadedDocument(
-            content=content,
-            source_file=path.name,
-            page_number=None,
+def _find_libreoffice_binary() -> str:
+    """Locate a usable headless LibreOffice binary."""
+    for candidate in _LIBREOFFICE_BINARY_CANDIDATES:
+        resolved = (
+            candidate
+            if candidate.startswith("/") and Path(candidate).exists()
+            else shutil.which(candidate)
         )
-    ]
+
+        if resolved:
+            return resolved
+
+    raise ValueError(
+        "DOCX ingestion requires LibreOffice for page-accurate extraction, "
+        "but no LibreOffice installation was found. Install it (e.g. "
+        "`brew install --cask libreoffice` on macOS, or "
+        "`apt-get install libreoffice` on Linux) and ensure `soffice` is "
+        "on PATH."
+    )
 
 
-def _heading_level(style_name: str) -> int:
-    """Extract the heading level (clamped 1-6) from a style name like 'Heading 2'."""
-    digits = "".join(char for char in style_name if char.isdigit())
-    level = int(digits) if digits else 1
+def _convert_docx_to_pdf(path: Path) -> Path:
+    """
+    Render a DOCX file to PDF using headless LibreOffice.
 
-    return min(max(level, 1), 6)
+    Each conversion runs with its own temporary user profile
+    (`-env:UserInstallation`) so concurrent uploads don't collide on
+    LibreOffice's shared profile lock.
+    """
+    binary = _find_libreoffice_binary()
 
+    with (
+        tempfile.TemporaryDirectory(prefix="smartdoc_docx2pdf_") as output_dir,
+        tempfile.TemporaryDirectory(prefix="smartdoc_lo_profile_") as profile_dir,
+    ):
+        try:
+            result = subprocess.run(
+                [
+                    binary,
+                    "--headless",
+                    "--norestore",
+                    f"-env:UserInstallation=file://{profile_dir}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    output_dir,
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_LIBREOFFICE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(
+                f"Converting {path.name} to PDF timed out after "
+                f"{_LIBREOFFICE_TIMEOUT_SECONDS}s."
+            ) from exc
 
-def _render_docx_table(table: DocxTable) -> str:
-    """Render a DOCX table as readable, pipe-delimited rows."""
-    rows: list[str] = []
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise ValueError(
+                f"LibreOffice failed to convert {path.name} to PDF: {detail}"
+            )
 
-    for row in table.rows:
-        cells = [cell.text.strip() for cell in row.cells]
+        converted_path = Path(output_dir) / f"{path.stem}.pdf"
 
-        if any(cells):
-            rows.append(" | ".join(cells))
+        if not converted_path.exists():
+            raise ValueError(f"LibreOffice did not produce a PDF for {path.name}.")
 
-    return "\n".join(rows)
+        # Copy out of the temp dirs before they're cleaned up on exit.
+        final_fd, final_name = tempfile.mkstemp(suffix=".pdf")
+        final_path = Path(final_name)
+
+        with open(final_fd, "wb") as final_file:
+            final_file.write(converted_path.read_bytes())
+
+        return final_path
 
 
 def _load_txt(path: Path) -> list[LoadedDocument]:

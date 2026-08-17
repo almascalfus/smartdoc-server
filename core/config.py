@@ -25,21 +25,40 @@ class Settings(BaseSettings):
     milvus_collection_name: str = "internal_docs"
     milvus_dimension: int = 384
 
+    database_url: str = "postgresql+psycopg://smartdoc:smartdoc@localhost:5432/smartdoc"
+
+    jwt_secret_key: str
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 60
+
     # Chunking
     chunk_size: int = 800
     chunk_overlap: int = 100
 
     # Retrieval
     top_k: int = 5
-    # Cosine similarity floor for keeping a retrieved chunk. Small bi-encoder
-    # models (e.g. all-MiniLM-L6-v2) routinely score genuinely relevant
-    # question/answer pairs in the 0.25-0.45 range, so 0.60 discarded most
-    # correct matches. Tune per corpus/embedding model if needed.
+    
     similarity_threshold: float = 0.25
+
+    confidence_high_threshold: float = 0.55
+    confidence_medium_threshold: float = 0.35
+
+    max_followup_questions: int = 3
+    max_starter_questions: int = 3
+
+    max_files_per_upload: int = 10
+    max_file_size_mb: int = 20
+    max_total_upload_size_mb: int = 100
 
     # API
     app_name: str = "SmartDoc API"
     app_version: str = "1.0.0"
+
+    cors_allowed_origins: str = "http://localhost:5173"
+
+    @property
+    def cors_allowed_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_allowed_origins.split(",") if origin.strip()]
 
 @lru_cache
 def get_settings() -> Settings:

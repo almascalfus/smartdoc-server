@@ -1,5 +1,0 @@
-SmartDoc is an internal document assistant.
-
-Employees can use SmartDoc to search company policies.
-
-The standard notice period is 30 days.

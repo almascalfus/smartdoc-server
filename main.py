@@ -1,10 +1,18 @@
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 
+from backend.api.auth import router as auth_router
 from backend.api.routes import router
 from backend.core.config import settings
+from backend.db.database import init_db
 from backend.utils.logger import logger
 
 app = FastAPI(
@@ -15,7 +23,21 @@ app = FastAPI(
     ),
 )
 
+# Phase 7: the React frontend runs on its own origin (a different port in
+# dev, and possibly a different host entirely once deployed), and browsers
+# block cross-origin requests unless the server explicitly allows it. This
+# does not weaken auth in any way - every request still needs a valid
+# Bearer token, this just lets the browser make the request at all.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_allowed_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 app.include_router(router)
+app.include_router(auth_router)
 
 
 def _use_legacy_binary_format(node: Any) -> None:
@@ -64,8 +86,9 @@ app.openapi = custom_openapi
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    """Log application startup."""
+    """Log application startup and ensure database tables exist."""
     logger.info("%s is starting...", settings.app_name)
+    init_db()
 
 
 @app.get("/health", tags=["Health"])

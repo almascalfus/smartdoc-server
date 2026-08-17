@@ -1,11 +1,15 @@
 from dataclasses import dataclass
+from typing import Literal
 
 from openai import OpenAI, OpenAIError
 
 from backend.core.config import settings
-from backend.core.prompts import NO_CONTEXT_ANSWER, build_rag_prompt
+from backend.core.prompts import NO_CONTEXT_ANSWER, build_followup_prompt, build_rag_prompt
+from backend.services.llm_text import parse_line_list
 from backend.services.retriever import RetrievedChunk, retriever
 from backend.utils.logger import logger
+
+Confidence = Literal["high", "medium", "low"]
 
 
 class LLMGenerationError(RuntimeError):
@@ -18,6 +22,8 @@ class RAGSource:
 
     source_file: str
     page_number: int | None
+    score: float
+    text: str
 
 
 @dataclass
@@ -26,6 +32,8 @@ class RAGResponse:
 
     answer: str
     sources: list[RAGSource]
+    confidence: Confidence
+    followups: list[str]
 
 
 class RAGChain:
@@ -43,6 +51,7 @@ class RAGChain:
         self,
         question: str,
         top_k: int | None = None,
+        source_files: list[str] | None = None,
     ) -> RAGResponse:
         """
         Answer a question using retrieved document context.
@@ -50,6 +59,8 @@ class RAGChain:
         Args:
             question: User's natural-language question.
             top_k: Maximum number of chunks to retrieve.
+            source_files: If given, restrict retrieval to these documents
+                only. None/empty searches every indexed document.
 
         Returns:
             RAGResponse containing the answer and source references.
@@ -68,6 +79,7 @@ class RAGChain:
         chunks = self.retriever.retrieve(
             query=question,
             top_k=top_k,
+            source_files=source_files,
         )
 
         if not chunks:
@@ -79,6 +91,8 @@ class RAGChain:
             return RAGResponse(
                 answer=NO_CONTEXT_ANSWER,
                 sources=[],
+                confidence="low",
+                followups=[],
             )
 
         prompt = build_rag_prompt(
@@ -88,16 +102,40 @@ class RAGChain:
 
         answer = self._generate_answer(prompt)
 
-        sources = self._extract_sources(chunks)
+        # Chunks passing the similarity threshold doesn't guarantee the LLM
+        # actually found an answer in them - it may still decide, per the
+        # prompt's grounding rules, that none of the retrieved content
+        # answers the question. In that case no source should be cited,
+        # otherwise the response implies those documents contained an
+        # answer when the answer text itself says they didn't. The answer
+        # isn't grounded in anything either way, so confidence is "low"
+        # regardless of how well the (unused) chunks scored.
+        if answer == NO_CONTEXT_ANSWER:
+            sources: list[RAGSource] = []
+            confidence: Confidence = "low"
+            followups: list[str] = []
+        else:
+            sources = self._extract_sources(chunks)
+            confidence = self._compute_confidence(chunks)
+            followups = self._generate_followups(
+                question=question,
+                answer=answer,
+                chunks=chunks,
+                source_files=source_files,
+            )
 
         logger.info(
-            "Generated RAG response using %d sources",
+            "Generated RAG response using %d sources (confidence=%s, %d follow-ups)",
             len(sources),
+            confidence,
+            len(followups),
         )
 
         return RAGResponse(
             answer=answer,
             sources=sources,
+            confidence=confidence,
+            followups=followups,
         )
 
     def _generate_answer(self, prompt: str) -> str:
@@ -135,22 +173,120 @@ class RAGChain:
 
         return answer
 
+    def _generate_followups(
+        self,
+        question: str,
+        answer: str,
+        chunks: list[RetrievedChunk],
+        source_files: list[str] | None = None,
+    ) -> list[str]:
+        """
+        Suggest follow-up questions related to this answer.
+
+        The prompt asks the model to base suggestions only on the
+        retrieved context, but it doesn't always comply - it can still
+        surface a plausible-sounding question about a topic that isn't
+        actually in this document. A suggestion like that is worse than
+        no suggestion: clicking it just produces a confusing "I couldn't
+        find relevant information" for something that read like it should
+        work. So each candidate is re-validated with a real retrieval
+        call, scoped the same way the original question was, and only
+        ones that actually find something are ever shown.
+
+        Best-effort: this is a nice-to-have layered on top of the actual
+        answer, not something worth failing the whole request for, so an
+        OpenAI failure here is logged and swallowed rather than raised -
+        the caller just gets no follow-ups instead of an error.
+        """
+        prompt = build_followup_prompt(
+            question=question,
+            answer=answer,
+            chunks=chunks,
+            max_followups=settings.max_followup_questions,
+        )
+
+        try:
+            response = self.client.responses.create(
+                model=self.model,
+                input=prompt,
+            )
+        except OpenAIError:
+            logger.exception(
+                "Failed to generate follow-up questions (model=%s).",
+                self.model,
+            )
+            return []
+
+        candidates = parse_line_list(
+            response.output_text.strip(),
+            settings.max_followup_questions,
+        )
+
+        validated: list[str] = []
+
+        for candidate in candidates:
+            candidate_chunks = self.retriever.retrieve(
+                query=candidate,
+                source_files=source_files,
+            )
+
+            if candidate_chunks:
+                validated.append(candidate)
+            else:
+                logger.info(
+                    "Discarding a suggested follow-up with no supporting "
+                    "content: %s",
+                    candidate,
+                )
+
+        return validated
+
     @staticmethod
     def _extract_sources(
         chunks: list[RetrievedChunk],
     ) -> list[RAGSource]:
-        """Extract unique source references from retrieved chunks."""
-        sources: list[RAGSource] = []
+        """Extract unique source references from retrieved chunks.
+
+        Chunks are deduplicated by (source_file, page_number). When the
+        same source/page appears more than once (e.g. two overlapping
+        chunks from the same page), the highest of their scores is kept,
+        since that's the strongest evidence retrieval found for citing it -
+        its text comes along with it, so the UI can show the actual
+        passage behind a citation, not just its filename/page.
+        """
+        sources_by_key: dict[tuple[str, int | None], RAGSource] = {}
 
         for chunk in chunks:
-            source = RAGSource(
-                source_file=chunk.source_file,
-                page_number=chunk.page_number,
-            )
+            key = (chunk.source_file, chunk.page_number)
+            existing = sources_by_key.get(key)
 
-            if source not in sources:
-                sources.append(source)
+            if existing is None or chunk.score > existing.score:
+                sources_by_key[key] = RAGSource(
+                    source_file=chunk.source_file,
+                    page_number=chunk.page_number,
+                    score=chunk.score,
+                    text=chunk.text,
+                )
 
-        return sources
+        return list(sources_by_key.values())
+
+    @staticmethod
+    def _compute_confidence(chunks: list[RetrievedChunk]) -> Confidence:
+        """
+        Bucket retrieval quality into a high/medium/low confidence label.
+
+        Based on the single best-matching chunk's similarity score, since
+        one strong match is enough to ground an answer even if the rest of
+        the retrieved context is weaker filler.
+        """
+        top_score = max(chunk.score for chunk in chunks)
+
+        if top_score >= settings.confidence_high_threshold:
+            return "high"
+
+        if top_score >= settings.confidence_medium_threshold:
+            return "medium"
+
+        return "low"
 
 rag_chain = RAGChain()
