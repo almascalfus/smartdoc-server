@@ -1,17 +1,26 @@
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import openpyxl
 import pdfplumber
-from docx import Document as DocxDocument
-from docx.table import Table as DocxTable
 from pdfplumber.page import Page as PdfPage
 from pdfplumber.table import Table as PdfTable
 
 from backend.utils.logger import logger
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".pptx"}
 
+_LIBREOFFICE_TIMEOUT_SECONDS = 120
+
+_LIBREOFFICE_BINARY_CANDIDATES = (
+    "soffice",
+    "libreoffice",
+    "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+)
 
 @dataclass
 class LoadedDocument:
@@ -24,7 +33,7 @@ class LoadedDocument:
 
 def load_document(file_path: str | Path) -> list[LoadedDocument]:
     """
-    Load a PDF, DOCX, or TXT document.
+    Load a PDF, DOCX, TXT, XLSX, or PPTX document.
 
     Args:
         file_path: Path to the document.
@@ -58,10 +67,16 @@ def load_document(file_path: str | Path) -> list[LoadedDocument]:
     if extension == ".docx":
         return _load_docx(path)
 
+    if extension == ".xlsx":
+        return _load_xlsx(path)
+
+    if extension == ".pptx":
+        return _load_pptx(path)
+
     return _load_txt(path)
 
 
-def _load_pdf(path: Path) -> list[LoadedDocument]:
+def _load_pdf(path: Path, source_name: str | None = None) -> list[LoadedDocument]:
     """
     Extract text and tables from each page of a PDF document.
 
@@ -70,7 +85,14 @@ def _load_pdf(path: Path) -> list[LoadedDocument]:
     plain-text extraction - otherwise table content would appear twice
     per page: once cleanly structured, once as jumbled inline text
     with column structure and reading order lost.
+
+    Args:
+        path: Path to the PDF to read.
+        source_name: Filename to record as the source. Defaults to
+            `path.name`; used by DOCX ingestion to cite the original
+            `.docx` filename instead of its converted temp PDF's name.
     """
+    name = source_name or path.name
     documents: list[LoadedDocument] = []
 
     with pdfplumber.open(path) as pdf:
@@ -98,7 +120,7 @@ def _load_pdf(path: Path) -> list[LoadedDocument]:
             documents.append(
                 LoadedDocument(
                     content=content,
-                    source_file=path.name,
+                    source_file=name,
                     page_number=page_number,
                 )
             )
@@ -106,7 +128,7 @@ def _load_pdf(path: Path) -> list[LoadedDocument]:
     logger.info(
         "Loaded %d pages from %s",
         len(documents),
-        path.name,
+        name,
     )
 
     return documents
@@ -146,78 +168,180 @@ def _render_pdf_table(table: PdfTable) -> str:
 
 def _load_docx(path: Path) -> list[LoadedDocument]:
     """
-    Extract structured text from a DOCX document.
+    Extract page-accurate text and tables from a DOCX document.
 
-    Headings are rendered as markdown-style heading markers and list
-    items as bullet markers, with a blank line ahead of each so the
-    text splitter can split on natural section/heading boundaries
-    instead of treating the whole document as one flat blob. Tables
-    are extracted separately - `document.paragraphs` does not include
-    them, so they were previously dropped from ingestion entirely.
+    Raises:
+        ValueError: If LibreOffice is not installed or the conversion
+            fails or times out.
     """
-    document = DocxDocument(path)
+    return _load_via_pdf_conversion(path)
 
-    lines: list[str] = []
 
-    for paragraph in document.paragraphs:
-        text = paragraph.text.strip()
+def _load_pptx(path: Path) -> list[LoadedDocument]:
+    """
+    Extract slide-accurate text from a PPTX presentation.
 
-        if not text:
-            continue
+    Like DOCX, PPTX has no simple text-extraction path that preserves
+    reading order and slide layout (title/body/notes placeholders,
+    text boxes, tables) as reliably as just rendering the deck the way
+    PowerPoint would. So the same DOCX approach is reused here - see
+    `_load_via_pdf_conversion` - with one slide landing on each PDF
+    page, so each "page" in the resulting citations is a slide number.
 
-        style_name = paragraph.style.name if paragraph.style else ""
+    Raises:
+        ValueError: If LibreOffice is not installed or the conversion
+            fails or times out.
+    """
+    return _load_via_pdf_conversion(path)
 
-        if style_name.startswith("Heading"):
-            lines.append("")
-            lines.append(f"{'#' * _heading_level(style_name)} {text}")
-        elif style_name.startswith("List"):
-            lines.append(f"- {text}")
-        else:
-            lines.append(text)
 
-    for table in document.tables:
-        table_text = _render_docx_table(table)
+def _load_via_pdf_conversion(path: Path) -> list[LoadedDocument]:
+    """Convert a DOCX/PPTX file to PDF and extract it like a native PDF."""
+    converted_pdf_path = convert_to_pdf(path)
 
-        if table_text:
-            lines.append("")
-            lines.append(table_text)
+    try:
+        return _load_pdf(converted_pdf_path, source_name=path.name)
+    finally:
+        converted_pdf_path.unlink(missing_ok=True)
 
-    content = "\n".join(lines).strip()
 
-    if not content:
-        logger.warning("No text found in DOCX document: %s", path.name)
-        return []
+def _load_xlsx(path: Path) -> list[LoadedDocument]:
+    """
+    Extract one row at a time from an XLSX workbook, labeled by column
+    header - not one blob per sheet.
+    """
+    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    documents: list[LoadedDocument] = []
 
-    logger.info("Loaded DOCX document: %s", path.name)
+    try:
+        for sheet in workbook.worksheets:
+            headers: list[str] | None = None
 
-    return [
-        LoadedDocument(
-            content=content,
-            source_file=path.name,
-            page_number=None,
+            for row in sheet.iter_rows():
+                cells = [
+                    "" if cell.value is None else str(cell.value).strip()
+                    for cell in row
+                ]
+
+                if not any(cells):
+                    continue
+
+                if headers is None:
+                    headers = cells
+                    continue
+
+                lines = [
+                    f"{header}: {value}"
+                    for header, value in zip(headers, cells)
+                    if header
+                ]
+
+                if not lines:
+                    continue
+
+                content = f"Sheet: {sheet.title}\n" + "\n".join(lines)
+
+                documents.append(
+                    LoadedDocument(
+                        content=content,
+                        source_file=path.name,
+                        page_number=row[0].row,
+                    )
+                )
+    finally:
+        workbook.close()
+
+    logger.info(
+        "Loaded %d row(s) from %s",
+        len(documents),
+        path.name,
+    )
+
+    return documents
+
+
+def _find_libreoffice_binary() -> str:
+    """Locate a usable headless LibreOffice binary."""
+    for candidate in _LIBREOFFICE_BINARY_CANDIDATES:
+        resolved = (
+            candidate
+            if candidate.startswith("/") and Path(candidate).exists()
+            else shutil.which(candidate)
         )
-    ]
+
+        if resolved:
+            return resolved
+
+    raise ValueError(
+        "This file requires LibreOffice to convert for viewing/ingestion, "
+        "but no LibreOffice installation was found. Install it (e.g. "
+        "`brew install --cask libreoffice` on macOS, or "
+        "`apt-get install libreoffice` on Linux) and ensure `soffice` is "
+        "on PATH."
+    )
 
 
-def _heading_level(style_name: str) -> int:
-    """Extract the heading level (clamped 1-6) from a style name like 'Heading 2'."""
-    digits = "".join(char for char in style_name if char.isdigit())
-    level = int(digits) if digits else 1
+def convert_to_pdf(path: Path) -> Path:
+    """
+    Render a DOCX or PPTX file to PDF using headless LibreOffice.
 
-    return min(max(level, 1), 6)
+    Each conversion runs with its own temporary user profile
+    (`-env:UserInstallation`) so concurrent uploads don't collide on
+    LibreOffice's shared profile lock.
 
+    Shared by DOCX/PPTX ingestion (which then extract page/slide-accurate
+    text from the result) and the document preview endpoint (which serves
+    a PPTX's converted PDF directly to the browser).
+    """
+    binary = _find_libreoffice_binary()
 
-def _render_docx_table(table: DocxTable) -> str:
-    """Render a DOCX table as readable, pipe-delimited rows."""
-    rows: list[str] = []
+    with (
+        tempfile.TemporaryDirectory(prefix="smartdoc_office2pdf_") as output_dir,
+        tempfile.TemporaryDirectory(prefix="smartdoc_lo_profile_") as profile_dir,
+    ):
+        try:
+            result = subprocess.run(
+                [
+                    binary,
+                    "--headless",
+                    "--norestore",
+                    f"-env:UserInstallation=file://{profile_dir}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    output_dir,
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_LIBREOFFICE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(
+                f"Converting {path.name} to PDF timed out after "
+                f"{_LIBREOFFICE_TIMEOUT_SECONDS}s."
+            ) from exc
 
-    for row in table.rows:
-        cells = [cell.text.strip() for cell in row.cells]
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise ValueError(
+                f"LibreOffice failed to convert {path.name} to PDF: {detail}"
+            )
 
-        if any(cells):
-            rows.append(" | ".join(cells))
+        converted_path = Path(output_dir) / f"{path.stem}.pdf"
 
-    return "\n".join(rows)
+        if not converted_path.exists():
+            raise ValueError(f"LibreOffice did not produce a PDF for {path.name}.")
+
+        # Copy out of the temp dirs before they're cleaned up on exit.
+        final_fd, final_name = tempfile.mkstemp(suffix=".pdf")
+        final_path = Path(final_name)
+
+        with open(final_fd, "wb") as final_file:
+            final_file.write(converted_path.read_bytes())
+
+        return final_path
 
 
 def _load_txt(path: Path) -> list[LoadedDocument]:

@@ -1,11 +1,33 @@
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Literal
 
 from openai import OpenAI, OpenAIError
 
 from backend.core.config import settings
-from backend.core.prompts import NO_CONTEXT_ANSWER, build_rag_prompt
+from backend.core.prompts import (
+    NO_CONTEXT_ANSWER,
+    SMALL_TALK_MARKER,
+    build_followup_prompt,
+    build_rag_prompt,
+)
+from backend.services.llm_text import parse_line_list
 from backend.services.retriever import RetrievedChunk, retriever
 from backend.utils.logger import logger
+
+Confidence = Literal["high", "medium", "low"]
+
+_OVERVIEW_INTENT_RE = re.compile(
+    r"\b(summar\w*|overview|outline|synopsis|tl;?dr|rundown|gist|"
+    r"in a nutshell|high[- ]level)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_for_match(text: str) -> str:
+    """Lowercase and collapse punctuation to spaces, for loose substring matching."""
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
 class LLMGenerationError(RuntimeError):
@@ -18,6 +40,8 @@ class RAGSource:
 
     source_file: str
     page_number: int | None
+    score: float
+    text: str
 
 
 @dataclass
@@ -26,6 +50,8 @@ class RAGResponse:
 
     answer: str
     sources: list[RAGSource]
+    confidence: Confidence | None
+    followups: list[str]
 
 
 class RAGChain:
@@ -43,6 +69,7 @@ class RAGChain:
         self,
         question: str,
         top_k: int | None = None,
+        source_files: list[str] | None = None,
     ) -> RAGResponse:
         """
         Answer a question using retrieved document context.
@@ -50,6 +77,8 @@ class RAGChain:
         Args:
             question: User's natural-language question.
             top_k: Maximum number of chunks to retrieve.
+            source_files: If given, restrict retrieval to these documents
+                only. None/empty searches every indexed document.
 
         Returns:
             RAGResponse containing the answer and source references.
@@ -65,21 +94,11 @@ class RAGChain:
             question,
         )
 
-        chunks = self.retriever.retrieve(
-            query=question,
+        chunks = self._retrieve_chunks(
+            question=question,
             top_k=top_k,
+            source_files=source_files,
         )
-
-        if not chunks:
-            logger.info(
-                "No relevant chunks retrieved for question, skipping LLM call: %s",
-                question,
-            )
-
-            return RAGResponse(
-                answer=NO_CONTEXT_ANSWER,
-                sources=[],
-            )
 
         prompt = build_rag_prompt(
             question=question,
@@ -88,17 +107,106 @@ class RAGChain:
 
         answer = self._generate_answer(prompt)
 
-        sources = self._extract_sources(chunks)
+        if answer.startswith(SMALL_TALK_MARKER):
+            answer = answer[len(SMALL_TALK_MARKER) :].strip()
+            sources: list[RAGSource] = []
+            confidence: Confidence | None = None
+            followups: list[str] = []
+        elif answer == NO_CONTEXT_ANSWER:
+            sources = []
+            confidence = "low"
+            followups = []
+        elif not chunks:
+            sources = []
+            confidence = None
+            followups = []
+        else:
+            sources = self._extract_sources(self._filter_for_citation(chunks))
+            confidence = self._compute_confidence(chunks)
+            followups = self._generate_followups(
+                question=question,
+                answer=answer,
+                chunks=chunks,
+                source_files=source_files,
+            )
 
         logger.info(
-            "Generated RAG response using %d sources",
+            "Generated RAG response using %d sources (confidence=%s, %d follow-ups)",
             len(sources),
+            confidence,
+            len(followups),
         )
 
         return RAGResponse(
             answer=answer,
             sources=sources,
+            confidence=confidence,
+            followups=followups,
         )
+
+    def _retrieve_chunks(
+        self,
+        question: str,
+        top_k: int | None,
+        source_files: list[str] | None,
+    ) -> list[RetrievedChunk]:
+        """
+        Retrieve chunks to answer `question`, routing a "summarize this
+        document" request to a full-document overview sample instead of
+        ordinary similarity search - see
+        Retriever.retrieve_document_overview() for why plain similarity
+        search doesn't work for that kind of request.
+        """
+        target_file = self._resolve_overview_target(question, source_files)
+
+        if target_file:
+            chunks = self.retriever.retrieve_document_overview(
+                target_file,
+                sample_size=settings.overview_sample_size,
+            )
+            if chunks:
+                return chunks
+
+        return self.retriever.retrieve(
+            query=question,
+            top_k=top_k,
+            source_files=source_files,
+        )
+
+    def _resolve_overview_target(
+        self,
+        question: str,
+        source_files: list[str] | None,
+    ) -> str | None:
+        """
+        Return the single document to summarize, if `question` is asking
+        to summarize/give an overview of one - either because the chat
+        is already scoped to exactly one document, or because the
+        question names one of the indexed documents by filename.
+        """
+        if not _OVERVIEW_INTENT_RE.search(question):
+            return None
+
+        if source_files:
+            return source_files[0] if len(source_files) == 1 else None
+
+        return self._find_named_document(question)
+
+    def _find_named_document(self, question: str) -> str | None:
+        """Return an indexed filename mentioned by name in `question`, if any."""
+        normalized_question = _normalize_for_match(question)
+
+        for filename in self.retriever.list_indexed_files():
+            stem = filename.rsplit(".", 1)[0]
+            normalized_stem = _normalize_for_match(stem)
+
+            if len(normalized_stem) < 4:
+                continue
+
+            if normalized_stem in normalized_question:
+                return filename
+
+        return None
 
     def _generate_answer(self, prompt: str) -> str:
         """
@@ -135,22 +243,137 @@ class RAGChain:
 
         return answer
 
+    def _generate_followups(
+        self,
+        question: str,
+        answer: str,
+        chunks: list[RetrievedChunk],
+        source_files: list[str] | None = None,
+    ) -> list[str]:
+        """
+        Suggest follow-up questions related to this answer.
+        """
+        prompt = build_followup_prompt(
+            question=question,
+            answer=answer,
+            chunks=chunks,
+            max_followups=settings.max_followup_questions,
+        )
+
+        try:
+            response = self.client.responses.create(
+                model=self.model,
+                input=prompt,
+            )
+        except OpenAIError:
+            logger.exception(
+                "Failed to generate follow-up questions (model=%s).",
+                self.model,
+            )
+            return []
+
+        candidates = parse_line_list(
+            response.output_text.strip(),
+            settings.max_followup_questions,
+        )
+
+        validated: list[str] = []
+
+        if not candidates:
+            return validated
+
+        with ThreadPoolExecutor(max_workers=len(candidates)) as executor:
+            results = executor.map(
+                lambda candidate: self.retriever.retrieve(
+                    query=candidate,
+                    source_files=source_files,
+                ),
+                candidates,
+            )
+
+            for candidate, candidate_chunks in zip(candidates, results):
+                if candidate_chunks:
+                    validated.append(candidate)
+                else:
+                    logger.info(
+                        "Discarding a suggested follow-up with no supporting "
+                        "content: %s",
+                        candidate,
+                    )
+
+        return validated
+
+    @staticmethod
+    def _filter_for_citation(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """
+        Narrow chunks down to ones actually relevant enough to cite,
+        independent of how many were sent to the LLM as context.
+
+        Two floors apply together: the ordinary retrieval relevance
+        floor (`similarity_threshold`), and a floor relative to this
+        question's own best-scoring chunk (`citation_relative_margin`
+        below it). The absolute floor alone isn't selective enough for
+        an exhaustive scoped search (see Retriever.retrieve()'s
+        small-scope-exhaustive path) - every chunk a small, focused
+        document has tends to clear a low absolute bar by simply being
+        on the same general topic, even the ones that didn't actually
+        contribute to this specific answer. Scoring relative to the
+        best match for *this* question fixes that: a chunk clearing the
+        absolute floor only because everything in a focused document
+        does isn't necessarily one that specifically backed the answer
+        - the best-scoring chunk(s) are. Falls back to just the single
+        best-scoring chunk if nothing clears both floors, so an answer
+        is never shown with zero sources.
+        """
+        best_score = max(chunk.score for chunk in chunks)
+        threshold = max(settings.similarity_threshold, best_score - settings.citation_relative_margin)
+
+        relevant = [chunk for chunk in chunks if chunk.score >= threshold]
+
+        if relevant:
+            return relevant
+
+        return [max(chunks, key=lambda chunk: chunk.score)]
+
     @staticmethod
     def _extract_sources(
         chunks: list[RetrievedChunk],
     ) -> list[RAGSource]:
-        """Extract unique source references from retrieved chunks."""
-        sources: list[RAGSource] = []
+        """Extract unique source references from retrieved chunks.
+        """
+        sources_by_key: dict[tuple[str, int | None], RAGSource] = {}
 
         for chunk in chunks:
-            source = RAGSource(
-                source_file=chunk.source_file,
-                page_number=chunk.page_number,
-            )
+            key = (chunk.source_file, chunk.page_number)
+            existing = sources_by_key.get(key)
 
-            if source not in sources:
-                sources.append(source)
+            if existing is None or chunk.score > existing.score:
+                sources_by_key[key] = RAGSource(
+                    source_file=chunk.source_file,
+                    page_number=chunk.page_number,
+                    score=chunk.score,
+                    text=chunk.text,
+                )
 
-        return sources
+        return list(sources_by_key.values())
+
+    @staticmethod
+    def _compute_confidence(chunks: list[RetrievedChunk]) -> Confidence:
+        """
+        Bucket retrieval quality into a high/medium/low confidence label.
+
+        Based on the single best-matching chunk's similarity score, since
+        one strong match is enough to ground an answer even if the rest of
+        the retrieved context is weaker filler.
+        """
+        top_score = max(chunk.score for chunk in chunks)
+
+        if top_score >= settings.confidence_high_threshold:
+            return "high"
+
+        if top_score >= settings.confidence_medium_threshold:
+            return "medium"
+
+        return "low"
 
 rag_chain = RAGChain()
