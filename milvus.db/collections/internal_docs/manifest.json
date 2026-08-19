@@ -1,11 +1,11 @@
 {
-  "active_wal_number": 24,
-  "current_seq": 995,
+  "active_wal_number": 30,
+  "current_seq": 1045,
   "index_specs": {
     "embedding": {
       "build_params": {},
       "field_name": "embedding",
-      "index_type": "AUTOINDEX",
+      "index_type": "FLAT",
       "metric_type": "COSINE",
       "search_params": {}
     }
@@ -14,17 +14,17 @@
   "partitions": {
     "_default": {
       "data_files": [
-        "data/data_000107_000293.parquet",
-        "data/data_000297_000995.parquet"
+        "data/data_000297_000995.parquet",
+        "data/data_000159_001045.parquet"
       ],
       "delta_files": [
-        "delta/delta_000145_000145.parquet",
-        "delta/delta_000150_000150.parquet",
-        "delta/delta_000153_000157.parquet",
-        "delta/delta_000294_000296.parquet"
+        "delta/delta_000294_000296.parquet",
+        "delta/delta_001000_001001.parquet",
+        "delta/delta_001003_001003.parquet",
+        "delta/delta_001013_001013.parquet"
       ]
     }
   },
   "schema_version": 1,
-  "version": 28
+  "version": 39
 }

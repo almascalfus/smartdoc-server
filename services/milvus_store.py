@@ -223,6 +223,62 @@ class MilvusStore:
 
         return normalized_results
 
+    def get_by_source(
+        self,
+        source_file: str,
+        limit: int = 10000,
+    ) -> list[dict[str, Any]]:
+        """
+        Fetch every chunk belonging to one source file directly, with no
+        vector search involved.
+
+        Used for "summarize this document" requests: those have no
+        specific fact to match an embedding against, so they need the
+        document's full content rather than a similarity-ranked subset
+        of it.
+
+        Args:
+            source_file: Exact filename to fetch chunks for.
+            limit: Maximum number of chunks to return.
+
+        Returns:
+            Normalized records with text/source_file/page_number - no
+            distance, since nothing here was ranked by similarity.
+        """
+        filter_expression = f'source_file == "{_escape_filter_value(source_file)}"'
+
+        rows = self.client.query(
+            collection_name=self.collection_name,
+            filter=filter_expression,
+            output_fields=["text", "source_file", "page_number"],
+            limit=limit,
+        )
+
+        return [
+            {
+                "text": row.get("text", ""),
+                "source_file": row.get("source_file", "unknown"),
+                "page_number": row.get("page_number", 0),
+            }
+            for row in rows
+        ]
+
+    def list_source_files(self) -> list[str]:
+        """
+        Return the distinct filenames currently indexed in the vector
+        store, for matching filenames a user mentions by name in a
+        question (e.g. "summarize X.pdf") against what's actually
+        searchable.
+        """
+        rows = self.client.query(
+            collection_name=self.collection_name,
+            filter='source_file != ""',
+            output_fields=["source_file"],
+            limit=10000,
+        )
+
+        return sorted({row.get("source_file", "") for row in rows if row.get("source_file")})
+
     def delete_by_source(self, source_file: str) -> None:
         """
         Delete all chunks belonging to a source file.

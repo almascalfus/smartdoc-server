@@ -42,11 +42,12 @@ class AskResponse(BaseModel):
 
     answer: str
     sources: list[Source]
-    confidence: Literal["high", "medium", "low"] = Field(
-        ...,
+    confidence: Literal["high", "medium", "low"] | None = Field(
+        default=None,
         description="How well the retrieved context grounds this answer. "
         "'low' means the match was weak or nothing relevant was found - "
-        "treat the answer as an unconfirmed best guess.",
+        "treat the answer as an unconfirmed best guess. null means no "
+        "document grounding was attempted at all (e.g. a greeting).",
     )
     followups: list[str] = Field(
         default_factory=list,
@@ -108,6 +109,7 @@ class DocumentResponse(BaseModel):
     file_type: str
     status: DocumentStatus
     chunks_created: int
+    file_size: int
     uploaded_by: int
     created_at: datetime
     updated_at: datetime

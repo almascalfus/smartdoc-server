@@ -5,13 +5,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import openpyxl
 import pdfplumber
 from pdfplumber.page import Page as PdfPage
 from pdfplumber.table import Table as PdfTable
 
 from backend.utils.logger import logger
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".pptx"}
 
 _LIBREOFFICE_TIMEOUT_SECONDS = 120
 
@@ -32,7 +33,7 @@ class LoadedDocument:
 
 def load_document(file_path: str | Path) -> list[LoadedDocument]:
     """
-    Load a PDF, DOCX, or TXT document.
+    Load a PDF, DOCX, TXT, XLSX, or PPTX document.
 
     Args:
         file_path: Path to the document.
@@ -65,6 +66,12 @@ def load_document(file_path: str | Path) -> list[LoadedDocument]:
 
     if extension == ".docx":
         return _load_docx(path)
+
+    if extension == ".xlsx":
+        return _load_xlsx(path)
+
+    if extension == ".pptx":
+        return _load_pptx(path)
 
     return _load_txt(path)
 
@@ -163,24 +170,94 @@ def _load_docx(path: Path) -> list[LoadedDocument]:
     """
     Extract page-accurate text and tables from a DOCX document.
 
-    DOCX stores no fixed page boundaries in its XML - Word computes
-    pagination dynamically at render/print time from fonts, margins,
-    and page size, none of which is saved in the file. The only way to
-    get real, citation-worthy page numbers is to render the document
-    the way Word would and see where pages actually fall, so the file
-    is converted to PDF via headless LibreOffice and then processed
-    with the same page-accurate extraction used for native PDFs.
+    Raises:
+        ValueError: If LibreOffice is not installed or the conversion
+            fails or times out.
+    """
+    return _load_via_pdf_conversion(path)
+
+
+def _load_pptx(path: Path) -> list[LoadedDocument]:
+    """
+    Extract slide-accurate text from a PPTX presentation.
+
+    Like DOCX, PPTX has no simple text-extraction path that preserves
+    reading order and slide layout (title/body/notes placeholders,
+    text boxes, tables) as reliably as just rendering the deck the way
+    PowerPoint would. So the same DOCX approach is reused here - see
+    `_load_via_pdf_conversion` - with one slide landing on each PDF
+    page, so each "page" in the resulting citations is a slide number.
 
     Raises:
         ValueError: If LibreOffice is not installed or the conversion
             fails or times out.
     """
-    converted_pdf_path = _convert_docx_to_pdf(path)
+    return _load_via_pdf_conversion(path)
+
+
+def _load_via_pdf_conversion(path: Path) -> list[LoadedDocument]:
+    """Convert a DOCX/PPTX file to PDF and extract it like a native PDF."""
+    converted_pdf_path = convert_to_pdf(path)
 
     try:
         return _load_pdf(converted_pdf_path, source_name=path.name)
     finally:
         converted_pdf_path.unlink(missing_ok=True)
+
+
+def _load_xlsx(path: Path) -> list[LoadedDocument]:
+    """
+    Extract one row at a time from an XLSX workbook, labeled by column
+    header - not one blob per sheet.
+    """
+    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    documents: list[LoadedDocument] = []
+
+    try:
+        for sheet in workbook.worksheets:
+            headers: list[str] | None = None
+
+            for row in sheet.iter_rows():
+                cells = [
+                    "" if cell.value is None else str(cell.value).strip()
+                    for cell in row
+                ]
+
+                if not any(cells):
+                    continue
+
+                if headers is None:
+                    headers = cells
+                    continue
+
+                lines = [
+                    f"{header}: {value}"
+                    for header, value in zip(headers, cells)
+                    if header
+                ]
+
+                if not lines:
+                    continue
+
+                content = f"Sheet: {sheet.title}\n" + "\n".join(lines)
+
+                documents.append(
+                    LoadedDocument(
+                        content=content,
+                        source_file=path.name,
+                        page_number=row[0].row,
+                    )
+                )
+    finally:
+        workbook.close()
+
+    logger.info(
+        "Loaded %d row(s) from %s",
+        len(documents),
+        path.name,
+    )
+
+    return documents
 
 
 def _find_libreoffice_binary() -> str:
@@ -196,7 +273,7 @@ def _find_libreoffice_binary() -> str:
             return resolved
 
     raise ValueError(
-        "DOCX ingestion requires LibreOffice for page-accurate extraction, "
+        "This file requires LibreOffice to convert for viewing/ingestion, "
         "but no LibreOffice installation was found. Install it (e.g. "
         "`brew install --cask libreoffice` on macOS, or "
         "`apt-get install libreoffice` on Linux) and ensure `soffice` is "
@@ -204,18 +281,22 @@ def _find_libreoffice_binary() -> str:
     )
 
 
-def _convert_docx_to_pdf(path: Path) -> Path:
+def convert_to_pdf(path: Path) -> Path:
     """
-    Render a DOCX file to PDF using headless LibreOffice.
+    Render a DOCX or PPTX file to PDF using headless LibreOffice.
 
     Each conversion runs with its own temporary user profile
     (`-env:UserInstallation`) so concurrent uploads don't collide on
     LibreOffice's shared profile lock.
+
+    Shared by DOCX/PPTX ingestion (which then extract page/slide-accurate
+    text from the result) and the document preview endpoint (which serves
+    a PPTX's converted PDF directly to the browser).
     """
     binary = _find_libreoffice_binary()
 
     with (
-        tempfile.TemporaryDirectory(prefix="smartdoc_docx2pdf_") as output_dir,
+        tempfile.TemporaryDirectory(prefix="smartdoc_office2pdf_") as output_dir,
         tempfile.TemporaryDirectory(prefix="smartdoc_lo_profile_") as profile_dir,
     ):
         try:

@@ -3,6 +3,22 @@ import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
+import torch
+
+# OMP_NUM_THREADS above caps OpenMP/BLAS-based backends, but PyTorch's own
+# native thread pool isn't one of those on every platform (notably Apple
+# Silicon, where it defaults to using every performance core for a single
+# model.encode()/.predict() call regardless of that env var). Each /ask
+# request runs its embedding + reranking inference on its own OS thread
+# (see routes.py's run_in_threadpool), so a handful of concurrent
+# requests each fanning out across every core oversubscribes the CPU -
+# every thread contends for the same cores and none of them make timely
+# progress, which looks indistinguishable from a hang to a waiting user.
+# Capping PyTorch to one thread per call bounds total CPU usage by
+# request concurrency instead of multiplying it per call.
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
+
 from typing import Any
 
 from fastapi import FastAPI
@@ -13,6 +29,8 @@ from backend.api.auth import router as auth_router
 from backend.api.routes import router
 from backend.core.config import settings
 from backend.db.database import init_db
+from backend.services.embeddings import get_embedding_model
+from backend.services.reranker import get_reranker_model
 from backend.utils.logger import logger
 
 app = FastAPI(
@@ -23,11 +41,6 @@ app = FastAPI(
     ),
 )
 
-# Phase 7: the React frontend runs on its own origin (a different port in
-# dev, and possibly a different host entirely once deployed), and browsers
-# block cross-origin requests unless the server explicitly allows it. This
-# does not weaken auth in any way - every request still needs a valid
-# Bearer token, this just lets the browser make the request at all.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_allowed_origins_list,
@@ -86,9 +99,20 @@ app.openapi = custom_openapi
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    """Log application startup and ensure database tables exist."""
+    """Log application startup, ensure database tables exist, and warm
+    the ML models used by /ask.
+
+    The embedding and reranker models are loaded lazily (and cached) on
+    first use - without this warmup, that ~10-15s load cost lands on
+    whichever user's request happens to be the first one in after the
+    process starts, making it look like a random latency spike. Loading
+    them here instead means the app only reports itself ready once the
+    real cost has already been paid.
+    """
     logger.info("%s is starting...", settings.app_name)
     init_db()
+    get_embedding_model()
+    get_reranker_model()
 
 
 @app.get("/health", tags=["Health"])

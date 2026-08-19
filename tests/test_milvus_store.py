@@ -89,6 +89,79 @@ def test_search_with_multiple_source_files_returns_matches_from_any_of_them():
     vector_store.delete_by_source("unrelated.pdf")
 
 
+def test_get_by_source_returns_every_chunk_for_that_file_with_no_vector_search():
+    # insert()'s replace-on-re-index behavior (see its docstring) deletes
+    # a source file's existing chunks before inserting new ones - so both
+    # of this file's rows must go in via one insert() call, like real
+    # multi-row ingestion does, not two separate single-row calls.
+    vector_store.insert(
+        [
+            {
+                "id": 9010,
+                "text": "Row one.",
+                "source_file": "sheet.xlsx",
+                "page_number": 1,
+                "embedding": generate_embedding("Row one."),
+            },
+            {
+                "id": 9011,
+                "text": "Row two.",
+                "source_file": "sheet.xlsx",
+                "page_number": 2,
+                "embedding": generate_embedding("Row two."),
+            },
+        ]
+    )
+    _insert_chunk(9012, "Unrelated file's content.", "other.pdf", page_number=1)
+
+    records = vector_store.get_by_source("sheet.xlsx")
+
+    assert {record["text"] for record in records} == {"Row one.", "Row two."}
+    assert all(record["source_file"] == "sheet.xlsx" for record in records)
+
+    vector_store.delete_by_source("sheet.xlsx")
+    vector_store.delete_by_source("other.pdf")
+
+
+def test_get_by_source_returns_nothing_for_an_unindexed_file():
+    assert vector_store.get_by_source("does-not-exist.pdf") == []
+
+
+def test_list_source_files_returns_the_distinct_indexed_filenames():
+    # Same reason as above - both policy.pdf rows go in via one insert()
+    # call so the second doesn't wipe the first via insert()'s
+    # replace-on-re-index behavior.
+    vector_store.insert(
+        [
+            {
+                "id": 9013,
+                "text": "Chunk one.",
+                "source_file": "policy.pdf",
+                "page_number": 1,
+                "embedding": generate_embedding("Chunk one."),
+            },
+            {
+                "id": 9014,
+                "text": "Chunk two.",
+                "source_file": "policy.pdf",
+                "page_number": 2,
+                "embedding": generate_embedding("Chunk two."),
+            },
+        ]
+    )
+    _insert_chunk(9015, "Chunk three.", "handbook.docx", page_number=1)
+
+    filenames = vector_store.list_source_files()
+
+    assert "policy.pdf" in filenames
+    assert "handbook.docx" in filenames
+    # Distinct, not one entry per chunk.
+    assert filenames.count("policy.pdf") == 1
+
+    vector_store.delete_by_source("policy.pdf")
+    vector_store.delete_by_source("handbook.docx")
+
+
 def test_search_source_file_filter_escapes_quotes_safely():
     """A filename containing a double quote shouldn't break out of the
     generated filter expression."""

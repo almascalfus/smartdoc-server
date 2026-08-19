@@ -17,7 +17,7 @@ import pytest
 from openai import OpenAIError
 
 from backend.core.config import settings
-from backend.core.prompts import NO_CONTEXT_ANSWER
+from backend.core.prompts import NO_CONTEXT_ANSWER, SMALL_TALK_MARKER
 from backend.db.models import Document, DocumentStatus
 from backend.services.rag_chain import LLMGenerationError, rag_chain
 from backend.services.retriever import RetrievedChunk
@@ -71,18 +71,77 @@ def test_ragchain_rejects_a_whitespace_only_question_directly():
 
 
 # ---------------------------------------------------------------------------
+# Small talk (greetings, thanks, farewells)
+#
+# Handled by the system prompt's own "Greetings and small talk" rule
+# (backend/core/prompts.py), not a keyword/regex pre-filter in code - the
+# model is always called, even with zero retrieved chunks, so it can
+# recognize small talk by actual language understanding rather than a
+# fixed pattern list that breaks on every unanticipated phrasing. These
+# tests simulate the model's decision via its mocked reply - the real
+# classification is the prompt's job, not these tests'.
+# ---------------------------------------------------------------------------
+
+
+def test_greeting_with_no_matching_chunks_gets_no_confidence_badge():
+    with _mock_retrieve([]) as fake_retrieve, _mock_llm(output_text=f"{SMALL_TALK_MARKER} Hello! How can I help?"):
+        response = rag_chain.ask("hii")
+
+    fake_retrieve.assert_called_once()  # still retrieves - just finds nothing
+    assert response.answer == "Hello! How can I help?"  # marker stripped
+    assert response.sources == []
+    assert response.confidence is None
+    assert response.followups == []
+
+
+def test_greeting_gets_no_confidence_badge_even_if_a_chunk_was_coincidentally_retrieved():
+    """Regression test: a short message like "hii" can, by coincidence,
+    still score just above the retrieval similarity threshold against
+    some unrelated chunk. Whether the reply is small talk must be judged
+    by the model's own marker, not by "were there any chunks" - the
+    latter would mislabel this as a grounded (if low-confidence) answer
+    instead of the greeting reply it actually is."""
+    chunks = [RetrievedChunk(text="unrelated content", source_file="other.pdf", page_number=1, score=0.26)]
+
+    with _mock_retrieve(chunks), _mock_llm(output_text=f"{SMALL_TALK_MARKER} Hello! How can I help?"):
+        response = rag_chain.ask("hii")
+
+    assert response.answer == "Hello! How can I help?"
+    assert response.sources == []
+    assert response.confidence is None
+    assert response.followups == []
+
+
+def test_gibberish_with_no_matching_chunks_falls_back_to_no_context_answer():
+    """Unlike a greeting, gibberish has no small-talk reply to give - the
+    model falls through the prompt's rules to the fixed fallback
+    sentence, same as any other unanswerable question."""
+    with _mock_retrieve([]), _mock_llm(output_text=NO_CONTEXT_ANSWER):
+        response = rag_chain.ask("rhrhe")
+
+    assert response.answer == NO_CONTEXT_ANSWER
+    assert response.sources == []
+    assert response.confidence == "low"
+    assert response.followups == []
+
+
+# ---------------------------------------------------------------------------
 # No relevant chunks
 # ---------------------------------------------------------------------------
 
 
-def test_no_relevant_chunks_skips_the_llm_call():
-    with _mock_retrieve([]), _mock_llm(output_text="should never be used") as fake_llm:
+def test_no_relevant_chunks_still_calls_the_llm():
+    """Chunks alone don't decide the answer anymore - the model itself
+    sees the (empty) context and the question, and decides between a
+    small-talk reply and the NO_CONTEXT_ANSWER fallback per the prompt's
+    rules. This test's mocked reply simulates the fallback case."""
+    with _mock_retrieve([]), _mock_llm(output_text=NO_CONTEXT_ANSWER) as fake_llm:
         response = rag_chain.ask("What is the meaning of life?")
 
     assert response.answer == NO_CONTEXT_ANSWER
     assert response.sources == []
     assert response.confidence == "low"
-    fake_llm.assert_not_called()
+    fake_llm.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +198,10 @@ def test_sources_include_filename_and_pdf_page_number_and_are_deduplicated():
     chunks = [
         RetrievedChunk(text="chunk 1", source_file="hr-policy.pdf", page_number=3, score=0.9),
         RetrievedChunk(text="chunk 2", source_file="hr-policy.pdf", page_number=3, score=0.85),  # duplicate source
-        RetrievedChunk(text="chunk 3", source_file="handbook.docx", page_number=None, score=0.7),
+        # Close enough to the best score to both be cited (see the
+        # citation-relative-margin tests below for the "too far below
+        # the best match" case) - this test is about dedup, not margins.
+        RetrievedChunk(text="chunk 3", source_file="handbook.docx", page_number=None, score=0.82),
     ]
 
     with _mock_retrieve(chunks), _mock_llm(output_text="Some grounded answer."):
@@ -157,6 +219,84 @@ def test_sources_include_filename_and_pdf_page_number_and_are_deduplicated():
     text_by_file = {source.source_file: source.text for source in response.sources}
     assert text_by_file["hr-policy.pdf"] == "chunk 1"  # the text of the higher-scoring duplicate wins too
     assert text_by_file["handbook.docx"] == "chunk 3"
+
+
+def test_sources_exclude_chunks_below_the_similarity_threshold():
+    """Regression test: a small scoped search (see Retriever.retrieve())
+    can hand every chunk a small document has to the LLM, so an
+    aggregate question can be answered correctly - but citing all of
+    them for a single-fact lookup implies barely-related rows backed an
+    answer that really only came from one. Only chunks clearing the
+    normal relevance floor should be shown as sources, even though every
+    chunk still reaches the LLM."""
+    chunks = [
+        RetrievedChunk(text="Gaston's row", source_file="sheet.xlsx", page_number=7, score=0.52),
+        RetrievedChunk(text="Unrelated row 1", source_file="sheet.xlsx", page_number=2, score=0.14),
+        RetrievedChunk(text="Unrelated row 2", source_file="sheet.xlsx", page_number=3, score=0.16),
+    ]
+
+    with _mock_retrieve(chunks), _mock_llm_sequence("Gaston's date is 21/05/2015.", "A follow-up?"):
+        response = rag_chain.ask("What is the date associated with Gaston Brumm's record?")
+
+    assert len(response.sources) == 1
+    assert response.sources[0].text == "Gaston's row"
+
+
+def test_sources_fall_back_to_the_best_chunk_when_none_clear_the_threshold():
+    """An answer should never be shown with zero cited sources just
+    because every retrieved chunk happened to score low."""
+    chunks = [
+        RetrievedChunk(text="Weak match 1", source_file="sheet.xlsx", page_number=2, score=0.10),
+        RetrievedChunk(text="Weak match 2", source_file="sheet.xlsx", page_number=3, score=0.18),
+    ]
+
+    with _mock_retrieve(chunks), _mock_llm_sequence("Best guess answer.", "A follow-up?"):
+        response = rag_chain.ask("An obscure question")
+
+    assert len(response.sources) == 1
+
+
+def test_sources_exclude_chunks_too_far_below_the_best_match_even_above_the_similarity_threshold():
+    """Regression test: an exhaustive scoped search over one focused
+    document (e.g. a whole presentation) can hand the LLM a couple
+    dozen chunks that all loosely clear the ordinary similarity
+    threshold just by being on the same general topic - a slide
+    tangentially related to "Progressive Web Apps" scores similarly to
+    one on database migrations, since both are far more similar to
+    that phrase than truly unrelated text is. Citing all of them for
+    "what is the main topic of this presentation?" falsely implies
+    every one of them specifically backed the answer. Only chunks
+    within `citation_relative_margin` of the best match should be
+    cited, even though every chunk still reaches the LLM."""
+    chunks = [
+        RetrievedChunk(text="the standout match", source_file="deck.pptx", page_number=3, score=0.78),
+        RetrievedChunk(text="loosely on-topic 1", source_file="deck.pptx", page_number=8, score=0.62),
+        RetrievedChunk(text="loosely on-topic 2", source_file="deck.pptx", page_number=16, score=0.57),
+        RetrievedChunk(text="loosely on-topic 3", source_file="deck.pptx", page_number=7, score=0.33),
+    ]
+
+    with _mock_retrieve(chunks), _mock_llm_sequence("The main topic is X.", "A follow-up?"):
+        response = rag_chain.ask("What is the main topic of this presentation?")
+
+    assert len(response.sources) == 1
+    assert response.sources[0].text == "the standout match"
+
+
+def test_sources_include_every_chunk_within_the_margin_of_a_close_tie():
+    """Several genuinely-tied-best chunks should all be cited together
+    - the margin excludes chunks that trail well behind the best
+    match, not ones that are essentially just as strong."""
+    chunks = [
+        RetrievedChunk(text="tied 1", source_file="deck.pptx", page_number=1, score=0.90),
+        RetrievedChunk(text="tied 2", source_file="deck.pptx", page_number=2, score=0.88),
+        RetrievedChunk(text="tied 3", source_file="deck.pptx", page_number=3, score=0.85),
+        RetrievedChunk(text="well behind", source_file="deck.pptx", page_number=4, score=0.40),
+    ]
+
+    with _mock_retrieve(chunks), _mock_llm_sequence("An answer drawing on all three.", "A follow-up?"):
+        response = rag_chain.ask("A question with several equally strong matches")
+
+    assert {source.text for source in response.sources} == {"tied 1", "tied 2", "tied 3"}
 
 
 # ---------------------------------------------------------------------------
@@ -297,16 +437,26 @@ def test_followups_unsupported_by_any_real_content_are_discarded():
         "Who approves refund requests?"
     )
 
+    # Follow-up candidates are validated concurrently (one retrieval per
+    # candidate, run in a thread pool), so their `retrieve()` calls can
+    # land in any order - respond by query text rather than call order.
+    chunks_by_query = {
+        "How long do refunds take?": main_chunks,
+        "How do I request a refund?": [
+            RetrievedChunk(text="Fill out form R-1.", source_file="policy.pdf", page_number=3, score=0.6)
+        ],
+        # "electric kitchen machines" - nothing in this document supports it
+        "What types of electric kitchen machines are covered?": [],
+        "Who approves refund requests?": [
+            RetrievedChunk(text="Approved by finance.", source_file="policy.pdf", page_number=4, score=0.5)
+        ],
+    }
+
     with (
         patch.object(
             rag_chain.retriever,
             "retrieve",
-            side_effect=[
-                main_chunks,  # the main question
-                [RetrievedChunk(text="Fill out form R-1.", source_file="policy.pdf", page_number=3, score=0.6)],
-                [],  # "electric kitchen machines" - nothing in this document supports it
-                [RetrievedChunk(text="Approved by finance.", source_file="policy.pdf", page_number=4, score=0.5)],
-            ],
+            side_effect=lambda query, **_: chunks_by_query[query],
         ),
         _mock_llm_sequence("Refunds take 14 days.", followup_text),
     ):
@@ -352,6 +502,131 @@ def test_llm_saying_not_available_clears_sources_even_with_retrieved_chunks():
     assert response.sources == []
     # Not grounded in anything cited, regardless of the (unused) chunk's score.
     assert response.confidence == "low"
+
+
+# ---------------------------------------------------------------------------
+# "Summarize this document" requests
+#
+# These have no specific fact for similarity search to match, so they're
+# routed to Retriever.retrieve_document_overview() instead of the normal
+# retrieve() path - see RAGChain._retrieve_chunks()/_resolve_overview_target().
+# ---------------------------------------------------------------------------
+
+
+def _mock_overview(chunks):
+    return patch.object(rag_chain.retriever, "retrieve_document_overview", return_value=chunks)
+
+
+def _mock_indexed_files(filenames):
+    return patch.object(rag_chain.retriever, "list_indexed_files", return_value=filenames)
+
+
+def _mock_no_followups():
+    # Follow-up validation also calls retriever.retrieve() (to check each
+    # candidate has supporting content) - irrelevant to what these tests
+    # are checking, so it's stubbed out to keep the retrieve()
+    # call-count assertions below about the *main* retrieval only.
+    return patch.object(rag_chain, "_generate_followups", return_value=[])
+
+
+def test_summarize_request_naming_a_document_uses_the_overview_path():
+    chunks = [
+        RetrievedChunk(text="page 1 content", source_file="HR Policy Manual 2023 1.pdf", page_number=1, score=1.0),
+        RetrievedChunk(text="page 90 content", source_file="HR Policy Manual 2023 1.pdf", page_number=90, score=1.0),
+    ]
+
+    with (
+        _mock_indexed_files(["HR Policy Manual 2023 1.pdf", "other.pdf"]),
+        _mock_overview(chunks) as fake_overview,
+        _mock_retrieve([]) as fake_retrieve,
+        _mock_no_followups(),
+        _mock_llm(output_text="A full summary."),
+    ):
+        response = rag_chain.ask("Summarise the HR Policy Manual 2023 1.pdf for me")
+
+    fake_overview.assert_called_once_with(
+        "HR Policy Manual 2023 1.pdf", sample_size=settings.overview_sample_size
+    )
+    fake_retrieve.assert_not_called()
+    assert response.answer == "A full summary."
+    assert response.confidence == "high"  # score=1.0 on both sampled chunks
+    assert {source.page_number for source in response.sources} == {1, 90}
+
+
+def test_overview_request_scoped_to_a_single_document_uses_that_document():
+    chunks = [RetrievedChunk(text="content", source_file="policy.pdf", page_number=1, score=1.0)]
+
+    with (
+        _mock_overview(chunks) as fake_overview,
+        _mock_retrieve([]) as fake_retrieve,
+        _mock_no_followups(),
+        _mock_llm(output_text="A summary."),
+    ):
+        rag_chain.ask("Give me an overview of this", source_files=["policy.pdf"])
+
+    fake_overview.assert_called_once_with("policy.pdf", sample_size=settings.overview_sample_size)
+    fake_retrieve.assert_not_called()
+
+
+def test_overview_request_scoped_to_multiple_documents_falls_back_to_normal_retrieval():
+    """Which of several scoped documents to summarize is ambiguous -
+    fall back to ordinary retrieval rather than guessing one."""
+    chunks = [RetrievedChunk(text="content", source_file="a.pdf", page_number=1, score=0.9)]
+
+    with (
+        _mock_overview([]) as fake_overview,
+        _mock_retrieve(chunks) as fake_retrieve,
+        _mock_no_followups(),
+        _mock_llm(output_text="An answer."),
+    ):
+        rag_chain.ask("Summarize these", source_files=["a.pdf", "b.pdf"])
+
+    fake_overview.assert_not_called()
+    fake_retrieve.assert_called_once()
+
+
+def test_overview_request_with_no_matching_filename_falls_back_to_normal_retrieval():
+    chunks = [RetrievedChunk(text="content", source_file="a.pdf", page_number=1, score=0.9)]
+
+    with (
+        _mock_indexed_files(["a.pdf", "b.pdf"]),
+        _mock_overview([]) as fake_overview,
+        _mock_retrieve(chunks) as fake_retrieve,
+        _mock_no_followups(),
+        _mock_llm(output_text="An answer."),
+    ):
+        rag_chain.ask("Please give me a summary")
+
+    fake_overview.assert_not_called()
+    fake_retrieve.assert_called_once()
+
+
+def test_overview_path_falls_back_to_normal_retrieval_when_the_document_has_no_chunks():
+    chunks = [RetrievedChunk(text="content", source_file="policy.pdf", page_number=1, score=0.9)]
+
+    with (
+        _mock_overview([]) as fake_overview,
+        _mock_retrieve(chunks) as fake_retrieve,
+        _mock_no_followups(),
+        _mock_llm(output_text="An answer."),
+    ):
+        rag_chain.ask("Summarize this", source_files=["policy.pdf"])
+
+    fake_overview.assert_called_once()
+    fake_retrieve.assert_called_once()
+
+
+def test_ordinary_fact_question_never_checks_the_indexed_file_list():
+    """A plain fact question has no summarize/overview intent, so the
+    (slightly more expensive) filename-matching path should never run."""
+    chunks = [RetrievedChunk(text="content", source_file="a.pdf", page_number=1, score=0.9)]
+
+    with (
+        patch.object(rag_chain.retriever, "list_indexed_files", side_effect=AssertionError("should not be called")),
+        _mock_retrieve(chunks),
+        _mock_llm_sequence("An answer.", "A follow-up?"),
+    ):
+        rag_chain.ask("What is our vacation policy?")
 
 
 # ---------------------------------------------------------------------------

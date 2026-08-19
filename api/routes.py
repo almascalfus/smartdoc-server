@@ -2,7 +2,8 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from backend.api.deps import get_current_user, require_admin
@@ -17,6 +18,10 @@ from backend.api.schemas import (
 from backend.core.config import settings
 from backend.db.database import get_db
 from backend.db.models import Document, DocumentStatus, User, UserRole
+from backend.services.document_preview import (
+    convert_pptx_to_pdf_bytes,
+    render_xlsx_html,
+)
 from backend.services.ingestion import ingestion_service
 from backend.services.milvus_store import vector_store
 from backend.services.rag_chain import LLMGenerationError, rag_chain
@@ -27,13 +32,15 @@ router = APIRouter()
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "raw_docs"
 
-_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+_ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".pptx"}
 _BYTES_PER_MB = 1024 * 1024
 
 _CONTENT_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".txt": "text/plain",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
 
@@ -173,11 +180,13 @@ async def upload_documents(
                 document = Document(
                     filename=safe_name,
                     file_type=extension,
+                    file_size=len(contents),
                     uploaded_by=current_user.id,
                 )
                 db.add(document)
             else:
                 document.file_type = extension
+                document.file_size = len(contents)
                 document.uploaded_by = current_user.id
 
             document.status = DocumentStatus.PROCESSING
@@ -313,13 +322,22 @@ def get_document_file(
     document_id: int,
     db: Session = Depends(get_db),
     _current_user: User = Depends(require_admin),
-) -> FileResponse:
+) -> Response:
     """
-    Return the original uploaded file, for an admin to view it.
+    Return the uploaded file's content, for an admin to preview it.
 
     Admin-only: this returns the raw document, not just its metadata.
     "inline" tells the browser to display it (e.g. a PDF opens in a new
     tab) instead of forcing a download, where the browser is able to.
+
+    PDF/DOCX/TXT are returned as-is - the frontend already knows how to
+    render each of those itself (native PDF viewer, docx-preview, plain
+    text). XLSX and PPTX have no such browser-native or client-side
+    renderer, so they're converted here instead: XLSX to an HTML table,
+    PPTX to PDF (see backend/services/document_preview.py for why).
+    Both conversions run on every request rather than being cached
+    alongside the original file - simpler, and previewing the same file
+    repeatedly in a short span isn't the expected usage pattern.
     """
     document = db.query(Document).filter(Document.id == document_id).first()
 
@@ -332,6 +350,26 @@ def get_document_file(
         raise HTTPException(
             status_code=404,
             detail="The original file is no longer available on disk.",
+        )
+
+    if document.file_type == ".xlsx":
+        try:
+            html_content = render_xlsx_html(file_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return HTMLResponse(content=html_content)
+
+    if document.file_type == ".pptx":
+        try:
+            pdf_bytes = convert_pptx_to_pdf_bytes(file_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": "inline"},
         )
 
     return FileResponse(
@@ -415,7 +453,15 @@ async def ask_question(
         if request.source_files:
             _validate_source_files(db, request.source_files)
 
-        response = rag_chain.ask(
+        # rag_chain.ask() is a fully synchronous, CPU/network-bound call
+        # chain (embedding inference, Milvus search, cross-encoder
+        # reranking, OpenAI requests). Running it directly here would
+        # block this process's single event loop for the whole request,
+        # stalling every other concurrent request (including /health)
+        # behind it. Dispatching it to FastAPI's threadpool lets other
+        # requests keep being served while this one does its work.
+        response = await run_in_threadpool(
+            rag_chain.ask,
             question=request.question,
             source_files=request.source_files,
         )

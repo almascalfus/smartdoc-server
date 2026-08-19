@@ -67,6 +67,28 @@ def test_upload_valid_txt(client, admin_headers, mock_ingest, db):
     assert document.status == DocumentStatus.INDEXED
 
 
+def test_upload_valid_xlsx(client, admin_headers, mock_ingest, db):
+    response = _upload(client, admin_headers, "manual.xlsx")
+
+    assert response.status_code == 200
+    assert response.json()[0]["success"] is True
+
+    document = db.query(Document).filter(Document.filename == "manual.xlsx").first()
+    assert document.file_type == ".xlsx"
+    assert document.status == DocumentStatus.INDEXED
+
+
+def test_upload_valid_pptx(client, admin_headers, mock_ingest, db):
+    response = _upload(client, admin_headers, "manual.pptx")
+
+    assert response.status_code == 200
+    assert response.json()[0]["success"] is True
+
+    document = db.query(Document).filter(Document.filename == "manual.pptx").first()
+    assert document.file_type == ".pptx"
+    assert document.status == DocumentStatus.INDEXED
+
+
 # ---------------------------------------------------------------------------
 # Invalid uploads
 # ---------------------------------------------------------------------------
@@ -126,9 +148,51 @@ def test_uploading_an_existing_filename_replaces_it(client, admin_headers, mock_
     assert len(matching) == 1
 
 
+def test_upload_records_the_actual_byte_size_of_the_file(client, admin_headers, mock_ingest, db):
+    content = b"a" * 1234
+    response = _upload(client, admin_headers, "sized.txt", content=content)
+
+    assert response.status_code == 200
+
+    document = db.query(Document).filter(Document.filename == "sized.txt").first()
+    assert document.file_size == len(content)
+    assert response.json()[0]["success"] is True
+
+
+def test_reuploading_a_filename_with_different_content_updates_its_recorded_size(
+    client, admin_headers, mock_ingest, db
+):
+    _upload(client, admin_headers, "policy.txt", content=b"short")
+    _upload(client, admin_headers, "policy.txt", content=b"a much longer replacement file body")
+
+    document = db.query(Document).filter(Document.filename == "policy.txt").first()
+    assert document.file_size == len(b"a much longer replacement file body")
+
+
 # ---------------------------------------------------------------------------
 # Listing
 # ---------------------------------------------------------------------------
+
+
+def test_listed_documents_include_file_size(client, admin_headers, admin_user, db):
+    db.add_all(
+        [
+            Document(
+                filename="a.txt",
+                file_type=".txt",
+                status=DocumentStatus.INDEXED,
+                chunks_created=1,
+                file_size=4096,
+                uploaded_by=admin_user.id,
+            ),
+        ]
+    )
+    db.commit()
+
+    response = client.get("/documents", headers=admin_headers)
+
+    assert response.status_code == 200
+    assert response.json()[0]["file_size"] == 4096
 
 
 def test_admin_sees_all_document_statuses(client, admin_headers, admin_user, db):
@@ -227,6 +291,45 @@ def test_view_nonexistent_document_returns_404(client, admin_headers):
     response = client.get("/documents/999999/file", headers=admin_headers)
 
     assert response.status_code == 404
+
+
+def test_viewing_xlsx_returns_rendered_html(client, admin_headers, mock_ingest, db, monkeypatch):
+    """XLSX has no browser-native viewer, so the endpoint converts it to
+    an HTML table (see backend/services/document_preview.py) rather than
+    serving the raw file - the raw bytes here are a fake, since real
+    conversion is covered separately in test_document_preview.py."""
+    from backend.api import routes
+
+    monkeypatch.setattr(routes, "render_xlsx_html", lambda path: "<html>fake table</html>")
+
+    _upload(client, admin_headers, "manual.xlsx")
+    document = db.query(Document).filter(Document.filename == "manual.xlsx").first()
+
+    response = client.get(f"/documents/{document.id}/file", headers=admin_headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.text == "<html>fake table</html>"
+
+
+def test_viewing_pptx_returns_converted_pdf(client, admin_headers, mock_ingest, db, monkeypatch):
+    """PPTX has no browser-native viewer either, so the endpoint converts
+    it to PDF (via the same LibreOffice conversion ingestion already
+    uses) rather than serving the raw file - real conversion is covered
+    separately in test_document_preview.py."""
+    from backend.api import routes
+
+    monkeypatch.setattr(routes, "convert_pptx_to_pdf_bytes", lambda path: b"%PDF-fake-bytes")
+
+    _upload(client, admin_headers, "manual.pptx")
+    document = db.query(Document).filter(Document.filename == "manual.pptx").first()
+
+    response = client.get(f"/documents/{document.id}/file", headers=admin_headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/pdf")
+    assert "inline" in response.headers["content-disposition"]
+    assert response.content == b"%PDF-fake-bytes"
 
 
 # ---------------------------------------------------------------------------

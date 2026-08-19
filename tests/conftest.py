@@ -12,34 +12,18 @@ uses.
 
 import os
 
-# Same fix as backend/main.py, and for the same reason: this project
-# transitively imports both PyTorch (via sentence-transformers) and Arrow
-# (via pymilvus), and each bundles its own OpenMP runtime. Loading both in
-# one process can segfault (confirmed during earlier development). This
-# must be set before those libraries are imported anywhere below.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import tempfile
 
-# A separate Postgres database for tests, so test data never touches the
-# real `smartdoc` database. Create it once with:
-#   psql "postgresql://<superuser>@localhost:5432/postgres" \
-#       -c "CREATE DATABASE smartdoc_test OWNER smartdoc;"
 os.environ["DATABASE_URL"] = (
     "postgresql+psycopg://smartdoc:smartdoc@localhost:5432/smartdoc_test"
 )
 
-# A throwaway Milvus Lite file per test run, so tests never open the same
-# file the dev server has locked, and never leave test vectors behind in
-# the real one.
 _TEST_MILVUS_DIR = tempfile.mkdtemp(prefix="smartdoc_test_milvus_")
 os.environ["MILVUS_DB_PATH"] = os.path.join(_TEST_MILVUS_DIR, "test_milvus.db")
 
-# Real values are never needed: OpenAI is always mocked in tests (see
-# test_rag.py), and the JWT secret only has to be *some* string. Using
-# `setdefault` means a real `.env` is still honored if present, but the
-# suite does not require one to run.
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-a-real-key")
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-jwt-secret-do-not-use-in-prod")
 

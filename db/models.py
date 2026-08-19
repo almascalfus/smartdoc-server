@@ -52,13 +52,6 @@ class User(Base):
 
 class DocumentStatus(str, enum.Enum):
     """Lifecycle status of an uploaded document.
-
-    Everything today happens synchronously inside the /upload request (no
-    background queue yet), so in practice a document moves straight from
-    UPLOADED to PROCESSING to INDEXED/FAILED within the same request. The
-    states still matter for figuring out what went wrong, though - a
-    document stuck on PROCESSING (server crashed mid-request) or FAILED
-    is a document /ask should not be citing.
     """
 
     UPLOADED = "uploaded"
@@ -96,6 +89,8 @@ class Document(Base):
     )
 
     chunks_created: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    file_size: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     uploaded_by: Mapped[int] = mapped_column(
         ForeignKey("users.id"),
